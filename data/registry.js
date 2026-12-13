@@ -3,5 +3,7 @@
  * 文件名以 .js 结尾，内容形如：(window.QBANKS = window.QBANKS || []).push({...});
  */
 window.QBANKS_FILES = [
-  'demo-med.js'
+  'demo-med.js',
+  '医学电子学基础.js',
+  '生理学-5-10-章.js'
 ];

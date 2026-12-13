@@ -35,10 +35,15 @@ from pathlib import Path
 
 SECTION_RE = re.compile(r'^\s*[【\[]?\s*([一二三四五六七八九十]+)\s*[、.．]\s*(.{0,40}?)\s*[】\]]?\s*$')
 NUM_RE = re.compile(r'^\s*(?:第\s*)?(\d{1,4})\s*[.、．:：)）]\s*(.+)$')
-OPT_RE = re.compile(r'^\s*[（(]?([A-Ha-h])\s*[.、．)）:：]\s*(.+)$')
+OPT_RE = re.compile(r'^\s*[（(]?([A-Ha-h])\s*(?:[.、．)）:：]\s*|\s+)(.+)$')
+OPT_TIGHT_RE = re.compile(r'^\s*([A-Ha-h])([\u4e00-\u9fff].+)$')
 ANS_RE = re.compile(r'^\s*[【\[]?\s*(?:答案|参考答案|正确答案|标准答案|answer)\s*[】\]]?\s*[：:]\s*(.*)$', re.I)
 EXP_RE = re.compile(r'^\s*[【\[]?\s*(?:解析|答案解析|详解|试题解析|分析|考点)\s*[】\]]?\s*[：:]\s*(.*)$')
 JUDGE_ANS = re.compile(r'^(正确|错误|对|错|√|×|✓|✗|是|否|真|假|T|F|true|false)$', re.I)
+
+CHAPTER_RE = re.compile(r'^第[一二三四五六七八九十\d]+章')
+TYPE_TAG_RE = re.compile(r'^【(.{1,20}?)】\s*$')
+INLINE_NUM_RE = re.compile(r'(?<=[^\s\d])\s+(\d{1,3})\s*[.、．]\s*(?=\S)')
 
 TYPE_RULES = [
     (r'多选|多项选择|不定项', 'multiple'),
@@ -63,8 +68,14 @@ def read_docx(path):
     from docx import Document
     doc = Document(path)
     lines = []
+
+    def push(text):
+        # Word 里用软换行(<w:br/>)塞在一段里的多行，python-docx 会拼成 "a\nb"
+        for ln in str(text).split('\n'):
+            lines.append(ln)
+
     for p in doc.paragraphs:
-        lines.append(p.text)
+        push(p.text)
     # 表格里的题目也要
     for table in doc.tables:
         for row in table.rows:
@@ -74,7 +85,8 @@ def read_docx(path):
             for c in cells:
                 if not uniq or c != uniq[-1]:
                     uniq.append(c)
-            lines.extend(uniq)
+            for c in uniq:
+                push(c)
     return lines
 
 
@@ -185,7 +197,75 @@ def clean_answer(ans, qtype):
     return ans
 
 
+def split_inline_numbers(lines):
+    """把 'E.粘液 3.下一题题干' 这种一行两题的拆开"""
+    out = []
+    for ln in lines:
+        parts = [ln]
+        changed = True
+        guard = 0
+        while changed and guard < 10:
+            changed = False
+            guard += 1
+            new_parts = []
+            for p in parts:
+                m = INLINE_NUM_RE.search(p)
+                if m and m.start() > 0:
+                    new_parts.append(p[:m.start()].strip())
+                    new_parts.append(p[m.start():].strip())
+                    changed = True
+                else:
+                    new_parts.append(p)
+            parts = new_parts
+        out.extend([x for x in parts if x])
+    return out
+
+
+def split_options_line(line):
+    """一行里挤了多个选项：'A. xxx  B. yyy  C. zzz' → (前缀, [xxx,yyy,zzz])"""
+    matches = list(re.finditer(r'(?:(?<=\s)|^)([A-H])\s*(?:[.、．]\s*|\s+|(?=[\u4e00-\u9fff]))', line))
+    if len(matches) < 2:
+        return None, []
+    prefix = line[:matches[0].start()].strip()
+    opts = []
+    for i, m in enumerate(matches):
+        start = m.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(line)
+        opts.append(line[start:end].strip())
+    return prefix, [o for o in opts if o]
+
+
+def extract_answer(stem):
+    """从题干里把答案抠出来：
+    'xxx（B）' / 'xxx（  D  ）' / 'xxx（ABCD）' / 'xxx位数为 B 位。' / 'xxx称为   A   。'
+    返回 (清理后的题干, 答案字母串或 '')
+    """
+    # 1) 括号答案，支持单选 B 和多选 ABCD
+    found = list(re.finditer(r'[（(]\s*([A-Ha-h]{1,8})\s*[)）]', stem))
+    if found:
+        last = found[-1]
+        letters = last.group(1).upper()
+        return (stem[:last.start()] + stem[last.end():]).strip(), letters
+    # 2) 题干里夹着的裸字母答案：'...位数为 B 位。'
+    m3 = re.search(r'[ \t]+([A-H])[ \t]+(?=[\u4e00-\u9fff（(])', stem)
+    if m3:
+        return (stem[:m3.start()] + ' ' + stem[m3.end():]).strip(), m3.group(1)
+    # 3) 末尾独立大写字母
+    m2 = re.search(r'\s{2,}([A-H])\s{2,}[。．.]?\s*$', stem)
+    if m2:
+        return (stem[:m2.start()] + stem[m2.end():]).strip(), m2.group(1)
+    return stem, ''
+
+
 def finalize(q):
+    # 兜底：答案可能和题干分在两行，合并后再抠一次
+    if not q.get('answer'):
+        clean, a = extract_answer(q['stem'])
+        if a:
+            q['stem'] = clean
+            q['answer'] = a
+            if len(a) > 1:
+                q['type'] = 'multiple'
     q['stem'] = re.sub(r'\s+', ' ', q['stem']).strip()
     q['explain'] = q['explain'].strip()
     q['answer'] = (q['answer'] or '').strip()
@@ -213,6 +293,7 @@ def finalize(q):
 
 
 def parse_questions(lines, default_type='single', verbose=True):
+    lines = split_inline_numbers(lines)
     qs = []
     cur = None
     chapter = ''
@@ -229,6 +310,35 @@ def parse_questions(lines, default_type='single', verbose=True):
     for raw in lines:
         line = (raw or '').replace('\u3000', ' ').strip()
         if not line:
+            continue
+
+        # 章节：第五章训练题
+        if CHAPTER_RE.match(line) and len(line) <= 30:
+            flush()
+            chapter = line
+            mode = None
+            continue
+
+        # 【单选题】这类题型标签
+        mt = TYPE_TAG_RE.match(line)
+        if mt:
+            t = detect_type(mt.group(1))
+            if t:
+                flush()
+                qtype = t
+                mode = None
+                continue
+
+        # 一行挤了多个选项：A. xxx   B. yyy
+        prefix, in_opts = split_options_line(line)
+        if cur is not None and len(in_opts) >= 2:
+            if prefix:
+                if mode == 'stem':
+                    cur['stem'] += ' ' + prefix
+                elif mode == 'option' and cur['options']:
+                    cur['options'][-1] += ' ' + prefix
+            cur['options'].extend(in_opts)
+            mode = 'option'
             continue
 
         # 章节 / 题型标题
@@ -263,9 +373,11 @@ def parse_questions(lines, default_type='single', verbose=True):
                 mode = 'explain'
             continue
 
-        # 选项
+        # 选项（先按标准格式，再按 'A内容' 这种紧贴格式）
         m = OPT_RE.match(line)
-        if m and cur is not None and len(cur['options']) < 10:
+        if not m and cur is not None and (cur.get('answer') or cur['options']):
+            m = OPT_TIGHT_RE.match(line)
+        if m and cur is not None and len(cur['options']) < 8:
             cur['options'].append(m.group(2).strip())
             mode = 'option'
             continue
@@ -276,13 +388,34 @@ def parse_questions(lines, default_type='single', verbose=True):
             body = m.group(2).strip()
             if not body:
                 continue
+            clean_stem, inline_ans = extract_answer(body)
+            q_kind = qtype
+            if len(inline_ans) > 1:
+                q_kind = 'multiple'
             flush()
             cur = {
-                'stem': body, 'options': [], 'answer': '', 'explain': '',
-                'type': qtype, 'chapter': chapter,
+                'stem': clean_stem, 'options': [], 'answer': inline_ans, 'explain': '',
+                'type': q_kind, 'chapter': chapter,
             }
             mode = 'stem'
             continue
+
+        # 题号丢失的题干：选项后面突然冒出一段带答案括号的新题干
+        if cur is not None and cur.get('answer') and not OPT_RE.match(line):
+            mq = re.search(r'[（(]\s*[A-Ha-h]\s*[)）]', line)
+            if mq and len(line) >= 8:
+                clean_stem, inline_ans = extract_answer(line)
+                if len(clean_stem) >= 4:
+                    q_kind = qtype
+                    if len(inline_ans) > 1:
+                        q_kind = 'multiple'
+                    flush()
+                    cur = {
+                        'stem': clean_stem, 'options': [], 'answer': inline_ans,
+                        'explain': '', 'type': q_kind, 'chapter': chapter,
+                    }
+                    mode = 'stem'
+                    continue
 
         # 续行
         if cur is None:
@@ -299,8 +432,14 @@ def parse_questions(lines, default_type='single', verbose=True):
             cur['stem'] += ' ' + line
     flush()
 
-    # 过滤掉没有题干或没有答案的
-    good = [q for q in qs if q['stem'] and (q['answer'] or q['options'])]
+    # 过滤：没题干 / 没答案 / 选项全是空壳的题
+    def options_ok(q):
+        if q['type'] not in ('single', 'multiple'):
+            return True
+        real = [o for o in q['options'] if re.sub(r'[A-Ha-h.、．)）(（:：\s]', '', str(o))]
+        return len(real) >= 2
+
+    good = [q for q in qs if q['stem'] and (q['answer'] or q['options']) and options_ok(q)]
     skipped = len(qs) - len(good)
     if verbose:
         print(f'  解析出 {len(good)} 题' + (f'（跳过 {skipped} 条残缺记录）' if skipped else ''))
